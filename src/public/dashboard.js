@@ -149,8 +149,12 @@ function usageFingerprint(status) {
 
 // Update the adaptive interval after a refresh completes. Only 5-hour usage
 // counts as a change; weekly usage and reset countdowns do not.
-function updateAdaptiveRefreshInterval(usageChanged) {
-  if (usageChanged) {
+function updateAdaptiveRefreshInterval(usageChanged, usageExhausted = false) {
+  if (usageExhausted) {
+    // 5-hour quota is spent: nothing changes until it resets, so skip the
+    // ladder and poll at the slowest interval.
+    currentRefreshSeconds = MAX_REFRESH_SECONDS;
+  } else if (usageChanged) {
     currentRefreshSeconds = REFRESH_OPTION_SECONDS[0];
   } else {
     const currentIndex = REFRESH_OPTION_SECONDS.indexOf(currentRefreshSeconds);
@@ -182,6 +186,7 @@ async function refreshAllAccounts() {
   );
 
   let usageChanged = false;
+  let usageExhausted = false;
   let compared = false;
   // Only clear grid AFTER we have new results to avoid brief blank flash
   grid.innerHTML = '';
@@ -196,22 +201,28 @@ async function refreshAllAccounts() {
       }
     } else {
       const accountId = result.value.account.id;
+      const status = result.value.status;
+      if ((status?.usage?.percentage ?? 0) >= 100) {
+        usageExhausted = true;
+      }
       const previous = cachedStatuses[accountId];
       if (previous) {
         compared = true;
-        if (usageFingerprint(previous) !== usageFingerprint(result.value.status)) {
+        if (usageFingerprint(previous) !== usageFingerprint(status)) {
           usageChanged = true;
         }
       }
-      cachedStatuses[accountId] = result.value.status;
-      renderAccountCard(result.value.account, result.value.status, false, null);
+      cachedStatuses[accountId] = status;
+      renderAccountCard(result.value.account, status, false, null);
     }
   }
 
   // The initial load has nothing to compare against, so keep the selected
-  // baseline for the first interval instead of advancing immediately.
-  if (compared) {
-    updateAdaptiveRefreshInterval(usageChanged);
+  // baseline for the first interval instead of advancing immediately. An
+  // exhausted 5-hour quota applies right away though: there is nothing to
+  // wait for before jumping to the slowest interval.
+  if (compared || usageExhausted) {
+    updateAdaptiveRefreshInterval(usageChanged, usageExhausted);
   }
 }
 
