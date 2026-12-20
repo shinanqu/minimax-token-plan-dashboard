@@ -23,15 +23,15 @@
           <option value="dark">🌙 Dark</option>
           <option value="system">💻 System</option>
         </select>
-        <select id="refreshIntervalSelect" class="refresh-select">
+        <select id="refreshIntervalSelect" class="refresh-select" title="Current refresh interval; adapts based on 5-hour usage changes">
           <option value="0">Manual</option>
           <option value="10">10s</option>
-          <option value="30" selected>30s</option>
+          <option value="30">30s</option>
           <option value="60">1min</option>
           <option value="300">5min</option>
-          <option value="600">10min</option>
+          <option value="600" selected>10min</option>
         </select>
-        <button id="refreshBtn" class="btn-secondary">
+        <button id="refreshBtn" class="btn-secondary" title="Refresh now">
           <span>Refresh</span>
           <span id="refreshTimerIndicator" class="refresh-timer-indicator"></span>
         </button>

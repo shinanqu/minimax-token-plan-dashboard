@@ -16,12 +16,29 @@ class ConfigManager {
     }
 
     if (fs.existsSync(this.configPath)) {
-      return JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
+      const config = JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
+      this.enforceSingleAccount(config);
+      return config;
     }
     return {
       accounts: [],
-      settings: { refreshInterval: 30, theme: 'gradient' }
+      settings: { refreshInterval: 600, theme: 'gradient' }
     };
+  }
+
+  // Single-account mode: keep only the most recently added account.
+  // Account ids are 'acc_<timestamp>', so the highest timestamp is the newest.
+  enforceSingleAccount(config) {
+    if (Array.isArray(config.accounts) && config.accounts.length > 1) {
+      const keep = config.accounts.reduce((latest, a) => {
+        const ts = parseInt(String(a.id).replace(/^acc_/, ''), 10) || 0;
+        const latestTs = parseInt(String(latest.id).replace(/^acc_/, ''), 10) || 0;
+        return ts > latestTs ? a : latest;
+      });
+      config.accounts = [{ ...keep, isDefault: true }];
+      fs.writeFileSync(this.configPath, JSON.stringify(config, null, 2));
+      console.log('[Config] Collapsed multiple accounts to single-account mode (kept most recent)');
+    }
   }
 
   migrateLegacyConfig() {
@@ -35,7 +52,7 @@ class ConfigManager {
           groupId: legacy.groupId,
           isDefault: true
         }],
-        settings: { refreshInterval: 30, theme: 'gradient' }
+        settings: { refreshInterval: 600, theme: 'gradient' }
       };
       fs.writeFileSync(this.configPath, JSON.stringify(newConfig, null, 2));
       console.log('[Config] Migrated legacy config to new format');
@@ -58,13 +75,14 @@ class ConfigManager {
 
   addAccount({ name, token, groupId }) {
     const id = 'acc_' + Date.now();
-    this.config.accounts.push({
+    // Single-account mode: a new account replaces any existing one.
+    this.config.accounts = [{
       id,
       name,
       token,
       groupId: groupId || null,
-      isDefault: this.config.accounts.length === 0
-    });
+      isDefault: true
+    }];
     this.saveConfig();
     return id;
   }

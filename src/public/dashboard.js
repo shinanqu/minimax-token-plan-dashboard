@@ -1,12 +1,39 @@
 const API_BASE = '/api';
 let accounts = [];
 let cachedStatuses = {};  // Cache last known good status per accountId
-let refreshInterval = 30000;
+// Adaptive polling is always active when auto-refresh is enabled. The user's
+// selected interval is the starting point; any 5-hour usage change drops
+// polling to 10 seconds, and unchanged polls climb the fixed ladder
+// 10s -> 30s -> 1m -> 5m -> 10m.
+const REFRESH_OPTION_SECONDS = [10, 30, 60, 300, 600];
+const MAX_REFRESH_SECONDS = 600;
+let selectedRefreshSeconds = MAX_REFRESH_SECONDS;
+let currentRefreshSeconds = MAX_REFRESH_SECONDS;
 let refreshTimer = null;
+let refreshInFlight = null;
 let isAutoRefresh = true;
 let currentTheme = 'gradient';
-let secondsSinceRefresh = 0;
 let refreshCounterTimer = null;
+let nextRefreshAt = null;
+
+function normalizeRefreshSetting(value) {
+  const seconds = Number(value);
+  if (seconds === 0) return 0;
+  return REFRESH_OPTION_SECONDS.includes(seconds) ? seconds : MAX_REFRESH_SECONDS;
+}
+
+
+function updateRefreshSelectDisplay() {
+  const refreshSelect = document.getElementById('refreshIntervalSelect');
+  if (refreshSelect) {
+    refreshSelect.value = String(isAutoRefresh ? currentRefreshSeconds : 0);
+  }
+}
+
+function resetAdaptiveInterval() {
+  currentRefreshSeconds = selectedRefreshSeconds;
+  updateRefreshSelectDisplay();
+}
 
 function getSystemTheme() {
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
@@ -85,13 +112,12 @@ async function fetchSettings() {
   try {
     const res = await fetch(`${API_BASE}/settings`);
     const settings = await res.json();
-    const interval = settings.refreshInterval || 30;
-    refreshInterval = interval * 1000;
-    isAutoRefresh = interval > 0;
+    selectedRefreshSeconds = settings.refreshInterval == null
+      ? MAX_REFRESH_SECONDS
+      : normalizeRefreshSetting(settings.refreshInterval);
+    isAutoRefresh = selectedRefreshSeconds !== 0;
+    resetAdaptiveInterval();
     currentTheme = settings.theme || 'gradient';
-
-    const refreshSelect = document.getElementById('refreshIntervalSelect');
-    if (refreshSelect) refreshSelect.value = interval.toString();
 
     const themeSelect = document.getElementById('themeSelect');
     if (themeSelect) themeSelect.value = currentTheme;
@@ -115,8 +141,27 @@ async function saveSettings(settings) {
   }
 }
 
+function usageFingerprint(status) {
+  const u = status?.usage;
+  if (!u) return null;
+  return [u.used ?? null, u.remaining ?? null, u.total ?? null, u.percentage ?? null].join('|');
+}
+
+// Update the adaptive interval after a refresh completes. Only 5-hour usage
+// counts as a change; weekly usage and reset countdowns do not.
+function updateAdaptiveRefreshInterval(usageChanged) {
+  if (usageChanged) {
+    currentRefreshSeconds = REFRESH_OPTION_SECONDS[0];
+  } else {
+    const currentIndex = REFRESH_OPTION_SECONDS.indexOf(currentRefreshSeconds);
+    if (currentIndex !== -1 && currentIndex < REFRESH_OPTION_SECONDS.length - 1) {
+      currentRefreshSeconds = REFRESH_OPTION_SECONDS[currentIndex + 1];
+    }
+  }
+  updateRefreshSelectDisplay();
+}
+
 async function refreshAllAccounts() {
-  resetRefreshCounter();
   const grid = document.getElementById('accountsGrid');
   const emptyState = document.getElementById('emptyState');
 
@@ -136,6 +181,8 @@ async function refreshAllAccounts() {
     accounts.map(account => fetchStatus(account.id).then(s => ({ account, status: s, error: null })).catch(e => ({ account, status: null, error: e.message })))
   );
 
+  let usageChanged = false;
+  let compared = false;
   // Only clear grid AFTER we have new results to avoid brief blank flash
   grid.innerHTML = '';
   for (const result of results) {
@@ -148,11 +195,24 @@ async function refreshAllAccounts() {
         renderErrorCard(result.value.account, result.value.error);
       }
     } else {
-      cachedStatuses[result.value.account.id] = result.value.status;
+      const accountId = result.value.account.id;
+      const previous = cachedStatuses[accountId];
+      if (previous) {
+        compared = true;
+        if (usageFingerprint(previous) !== usageFingerprint(result.value.status)) {
+          usageChanged = true;
+        }
+      }
+      cachedStatuses[accountId] = result.value.status;
       renderAccountCard(result.value.account, result.value.status, false, null);
     }
   }
 
+  // The initial load has nothing to compare against, so keep the selected
+  // baseline for the first interval instead of advancing immediately.
+  if (compared) {
+    updateAdaptiveRefreshInterval(usageChanged);
+  }
 }
 
 // Smooth color gradient for usage bars:
@@ -297,7 +357,11 @@ async function deleteAccount(id) {
 }
 
 function openModal() {
-  document.getElementById('addModal').classList.remove('hidden');
+  const modal = document.getElementById('addModal');
+  const hasAccount = accounts.length > 0;
+  modal.querySelector('h2').textContent = hasAccount ? 'Replace Account' : 'Add New Account';
+  modal.querySelector('button[type="submit"]').textContent = hasAccount ? 'Replace' : 'Add';
+  modal.classList.remove('hidden');
   document.getElementById('accountName').focus();
 }
 
@@ -338,37 +402,59 @@ function escapeHtml(text) {
 async function loadDashboard() {
   await fetchSettings();
   await fetchAccounts();
-  await refreshAllAccounts();
+  await refreshNow();
   startRefreshCounter();
-  setupAutoRefresh();
 }
 
-function setupAutoRefresh() {
+function savedRefreshInterval() {
+  return selectedRefreshSeconds;
+}
+
+function scheduleNextRefresh() {
   if (refreshTimer) {
-    clearInterval(refreshTimer);
+    clearTimeout(refreshTimer);
     refreshTimer = null;
   }
+  nextRefreshAt = null;
 
-  if (isAutoRefresh && refreshInterval > 0) {
-    refreshTimer = setInterval(refreshAllAccounts, refreshInterval);
+  if (!isAutoRefresh) {
+    updateRefreshTimerDisplay();
+    return;
   }
+
+  const delayMs = currentRefreshSeconds * 1000;
+  nextRefreshAt = Date.now() + delayMs;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    nextRefreshAt = null;
+    refreshNow();
+  }, delayMs);
+  updateRefreshTimerDisplay();
+}
+
+function refreshNow() {
+  if (refreshInFlight) return refreshInFlight;
+
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+  nextRefreshAt = null;
+
+  refreshInFlight = refreshAllAccounts().finally(() => {
+    refreshInFlight = null;
+    scheduleNextRefresh();
+  });
+  updateRefreshTimerDisplay();
+  return refreshInFlight;
 }
 
 function startRefreshCounter() {
   if (refreshCounterTimer) {
     clearInterval(refreshCounterTimer);
   }
-  secondsSinceRefresh = 0;
   updateRefreshTimerDisplay();
-  refreshCounterTimer = setInterval(() => {
-    secondsSinceRefresh++;
-    updateRefreshTimerDisplay();
-  }, 1000);
-}
-
-function resetRefreshCounter() {
-  secondsSinceRefresh = 0;
-  updateRefreshTimerDisplay();
+  refreshCounterTimer = setInterval(updateRefreshTimerDisplay, 1000);
 }
 
 function formatTimer(seconds) {
@@ -377,31 +463,64 @@ function formatTimer(seconds) {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+function formatRefreshInterval(seconds) {
+  if (seconds < 60) return `${seconds}s`;
+  return `${seconds / 60}min`;
+}
+
 function updateRefreshTimerDisplay() {
   const indicator = document.getElementById('refreshTimerIndicator');
-  if (indicator) {
-    indicator.textContent = formatTimer(secondsSinceRefresh);
+  const refreshBtn = document.getElementById('refreshBtn');
+  if (!indicator) return;
+
+  if (!isAutoRefresh) {
+    indicator.textContent = '';
+    if (refreshBtn) refreshBtn.title = 'Manual refresh';
+    return;
+  }
+
+  if (nextRefreshAt == null) {
+    indicator.textContent = refreshInFlight ? '…' : '';
+    if (refreshBtn) refreshBtn.title = refreshInFlight ? 'Refreshing…' : 'Adaptive refresh';
+    return;
+  }
+
+  const remaining = Math.max(0, Math.ceil((nextRefreshAt - Date.now()) / 1000));
+  const formatted = formatTimer(remaining);
+  indicator.textContent = `in ${formatted}`;
+  if (refreshBtn) {
+    refreshBtn.title = `Next refresh in ${formatted} (current interval: ${formatRefreshInterval(currentRefreshSeconds)})`;
   }
 }
 
 // Init
 document.getElementById('addAccountBtn').addEventListener('click', openModal);
 document.getElementById('refreshBtn').addEventListener('click', () => {
-  refreshAllAccounts();
-  startRefreshCounter();
+  refreshNow();
 });
 document.getElementById('addAccountForm').addEventListener('submit', handleAddAccount);
 document.getElementById('refreshIntervalSelect').addEventListener('change', async (e) => {
-  const interval = parseInt(e.target.value, 10);
-  refreshInterval = interval * 1000;
-  isAutoRefresh = interval > 0;
-  await saveSettings({ refreshInterval: interval, theme: currentTheme });
-  setupAutoRefresh();
+  selectedRefreshSeconds = normalizeRefreshSetting(e.target.value);
+  isAutoRefresh = selectedRefreshSeconds !== 0;
+  resetAdaptiveInterval();
+  await saveSettings({ refreshInterval: savedRefreshInterval(), theme: currentTheme });
+  if (isAutoRefresh) {
+    if (!refreshInFlight) {
+      scheduleNextRefresh();
+    }
+  } else {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    nextRefreshAt = null;
+    updateRefreshTimerDisplay();
+  }
 });
 document.getElementById('themeSelect').addEventListener('change', async (e) => {
   currentTheme = e.target.value;
   applyTheme(currentTheme);
-  await saveSettings({ refreshInterval: parseInt(document.getElementById('refreshIntervalSelect').value, 10), theme: currentTheme });
+  await saveSettings({ refreshInterval: savedRefreshInterval(), theme: currentTheme });
 });
 
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
